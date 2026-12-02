@@ -1,0 +1,90 @@
+name: Build Reloc unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'dist/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Prevent the IPA commit from triggering another build.
+    if: github.actor != 'github-actions[bot]'
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out build workspace
+        uses: actions/checkout@v4
+
+      - name: Clone upstream Reloc source (v1.0.7)
+        run: git clone --depth 1 --branch v1.0.7 https://github.com/Reukix/Reloc.git src
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Restore MFi-v3 credentials from secrets
+        env:
+          MFI_CERT_B64: ${{ secrets.MFI_CERT_P7B }}
+          MFI_KEY_B64: ${{ secrets.MFI_IDENTITY_PK8 }}
+        run: |
+          set -euo pipefail
+          test -n "$MFI_CERT_B64" || { echo "::error::Missing repository secret MFI_CERT_P7B"; exit 1; }
+          test -n "$MFI_KEY_B64" || { echo "::error::Missing repository secret MFI_IDENTITY_PK8"; exit 1; }
+          mkdir -p src/Reloc/Resources/MFi
+          printf '%s' "$MFI_CERT_B64" | base64 --decode > src/Reloc/Resources/MFi/certificate.p7b
+          printf '%s' "$MFI_KEY_B64" | base64 --decode > src/Reloc/Resources/MFi/identity.pk8
+          ls -l src/Reloc/Resources/MFi
+
+      - name: Generate Xcode project
+        working-directory: src
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
+        working-directory: src
+        run: |
+          xcodebuild build \
+            -project Reloc.xcodeproj \
+            -scheme Reloc \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="src/build/DerivedData/Build/Products/Release-iphoneos/Reloc.app"
+          test -d "$APP" || { echo "::error::Built app not found at $APP"; exit 1; }
+          rm -rf build/Payload
+          mkdir -p build/Payload dist
+          ditto "$APP" build/Payload/Reloc.app
+          (cd build && zip -qr ../dist/Reloc.ipa Payload)
+          test -s dist/Reloc.ipa
+          unzip -l dist/Reloc.ipa | head -20
+          ls -lh dist/Reloc.ipa
+
+      - name: Upload IPA as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reloc-unsigned-IPA
+          path: dist/Reloc.ipa
+          if-no-files-found: error
+
+      - name: Commit IPA to this repository
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f dist/Reloc.ipa
+          if git diff --cached --quiet; then
+            echo "IPA unchanged, nothing to commit."
+          else
+            git commit -m "chore: built Reloc unsigned IPA [skip ci]"
+            git push origin HEAD:main
+          fi
